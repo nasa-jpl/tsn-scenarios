@@ -272,6 +272,21 @@ class IstaxLowLevel:
         print(response.text)
 
     def config_activate_status(self):
+        # Only "DONE" ends this loop successfully. Everything else
+        # (the known "<html>" loading page, but also e.g. "RUN" --
+        # confirmed live, a legitimate transient "actively applying
+        # the config" state this code didn't previously know about,
+        # with a second line of ordinary boot/startup console chatter
+        # riding along that's irrelevant here since only the first
+        # line is ever inspected) just keeps retrying until the same
+        # timeout already in place below. This is deliberately NOT an
+        # enumerated whitelist of known-transient states: the failure
+        # this fixes is sporadic and not reliably reproducible on
+        # demand, so the fix needs to be robust against OTHER
+        # not-yet-seen transient responses too, not just the one
+        # that's been observed so far. The timeout raising on
+        # exhaustion is what still protects against a genuinely
+        # stuck/failed activation -- nothing here is unbounded.
         timeout = time.time() + 90
         while True:
             try:
@@ -284,15 +299,11 @@ class IstaxLowLevel:
                 time.sleep(3)
                 continue
             firstline = response.text.partition("\n")[0]
-            if firstline == "<html>":
-                if time.time() > timeout:
-                    raise IstaxError("timed out waiting for response")
-                time.sleep(3)
-                continue
-            elif response.text.partition("\n")[0] == "DONE":
+            if firstline == "DONE":
                 break
-            else:
-                raise IstaxError(f"activation failed with:\n{response.text.strip()}")
+            if time.time() > timeout:
+                raise IstaxError(f"timed out waiting for response (last status: {firstline!r})")
+            time.sleep(3)
 
     def _json_rpc_call(self, method: str, *args):
         data = {
