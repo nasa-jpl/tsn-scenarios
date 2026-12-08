@@ -222,6 +222,24 @@ class IstaxLowLevel:
             }
             session.proxies.update(proxies)
 
+        # requests' own default HTTPAdapter caps this session at 10
+        # concurrent connections -- too small for a caller that fans
+        # out many calls against ONE Istax instance concurrently (e.g.
+        # tnet_integrated_demo's demo_state.py seeding a mock from a
+        # real switch's full per-port config, one JSON-RPC call per
+        # port, run concurrently via asyncio.gather()): confirmed live
+        # that this silently drops calls past the 10th in flight
+        # ("Connection pool is full, discarding connection"), which
+        # then raises with an EMPTY exception message, not an HTTP
+        # error, making the real cause easy to miss. 20 (not a round
+        # guess) matches that caller's own real concurrency ceiling --
+        # every one of its calls runs via asyncio's default
+        # ThreadPoolExecutor, shared process-wide and capped at
+        # min(32, cpu_count()+4) <= 32 threads total, with headroom.
+        adapter = requests.adapters.HTTPAdapter(pool_maxsize=20)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+
         return session
 
     def config_upload(self, filename: str, merge: bool, config: TextIO):
