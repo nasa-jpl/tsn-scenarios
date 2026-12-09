@@ -345,6 +345,73 @@ class IstaxLowLevel:
         data = response.json()
         return data["result"]
 
+    def _json_rpc_batch_call(self, calls: list[tuple[str, tuple]]) -> list:
+        """Batched counterpart of _json_rpc_call() -- sends N (method,
+        params) pairs in ONE HTTP POST (a JSON-RPC 2.0 "Batch" request:
+        a JSON array of request objects instead of one object) instead
+        of N individual round trips, and returns their results as a
+        list in the SAME order `calls` was given. Confirmed live
+        against a real switch (mchp_ev23x71a) that this is supported
+        and returns byte-identical per-call results to the single-call
+        path -- each individual call's own cost (confirmed anywhere
+        from ~0.01s to ~2s depending on method) is otherwise dominated
+        by per-request HTTP/connection overhead more than the switch's
+        own work, which a batch collapses to one round trip's worth.
+
+        Matches each response entry back to its own request by the
+        `id` field -- NOT by response array order. The JSON-RPC 2.0
+        spec doesn't guarantee a server preserves request order in its
+        own response array, even though this switch's own firmware
+        happened to in every case tested here; matching by id means a
+        future firmware/vendor difference fails loudly (a missing id)
+        instead of silently pairing a method with the wrong result.
+
+        Raises IstaxError if any individual call in the batch returned
+        a non-null `error` field, naming which method failed --
+        `_json_rpc_call()` itself has no equivalent error-checking at
+        all (same behavior preserved there, unchanged), but batching
+        makes this matter more: a caller firing many unrelated `.get`
+        calls in one batch has no other way to tell which one failed
+        without this check.
+
+        `calls=[]` returns `[]` immediately, with no HTTP call at all
+        -- a caller that computed an empty batch (e.g. every key
+        already cached) doesn't need its own guard for this."""
+        if not calls:
+            return []
+
+        request_ids = [str(i) for i in range(len(calls))]
+        batch = [
+            {"method": method, "id": request_id, "params": list(args)}
+            for request_id, (method, args) in zip(request_ids, calls)
+        ]
+
+        # Same Connection: close workaround _json_rpc_call() above uses
+        # -- see that method's own comment for why (IStaX's own
+        # malformed HTTP status line otherwise blocks urllib until TCP
+        # timeout).
+        headers = {"Connection": "close"}
+        response = self.session.post(
+            f"http://{self.host}/json_rpc", json=batch, headers=headers
+        )
+        entries = response.json()
+        by_id = {entry["id"]: entry for entry in entries}
+
+        results = []
+        for request_id, (method, _args) in zip(request_ids, calls):
+            entry = by_id.get(request_id)
+            if entry is None:
+                raise IstaxError(
+                    f"batch response missing a result for request id "
+                    f"{request_id!r} (method {method!r})"
+                )
+            if entry.get("error") is not None:
+                raise IstaxError(
+                    f"batch call to {method!r} failed: {entry['error']!r}"
+                )
+            results.append(entry["result"])
+        return results
+
     def get_port_map(self) -> PortMap:
         result = self._json_rpc_call("port.namemap.get")
         ports = [self.transform_port_name(entry["key"]) for entry in result]
